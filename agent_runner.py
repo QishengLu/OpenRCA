@@ -192,8 +192,33 @@ def _build_objective(question: str, data_dir: str) -> str:
     return (
         f"{question}\n\n"
         f"{time_info}\n\n"
-        "Your task: identify the ROOT CAUSE microservice that caused the SLO violations.\n"
-        "Provide only the root cause component (service name) — no need for datetime or reason."
+        "Your task: identify the ROOT CAUSE microservice that caused the SLO violations, "
+        "and build a **causal propagation graph** showing how the fault propagated through the system.\n\n"
+        "During your investigation, keep track of:\n"
+        "- Which services are affected (nodes) and their abnormal state\n"
+        "- How faults propagate between services (edges)\n"
+        "- Which service(s) are the root cause (the origin of the fault propagation)\n\n"
+        "## Required Output Format\n\n"
+        "Your final answer MUST be a CausalGraph JSON with this structure:\n"
+        "```json\n"
+        "{\n"
+        '  "nodes": [\n'
+        '    {"component": "ts-xxx-service", "kind": "service", "state": ["HIGH_LATENCY"], "timestamp": 1234567890}\n'
+        "  ],\n"
+        '  "edges": [\n'
+        '    {"source": "ts-a-service", "target": "ts-b-service", "kind": "calls"}\n'
+        "  ],\n"
+        '  "root_causes": [\n'
+        '    {"component": "ts-xxx-service", "kind": "service", "state": ["HIGH_ERROR_RATE"], "timestamp": 1234567890}\n'
+        "  ],\n"
+        '  "component_to_service": {}\n'
+        "}\n"
+        "```\n\n"
+        "**Available States**: HEALTHY, HIGH_ERROR_RATE, HIGH_LATENCY, UNAVAILABLE, "
+        "TIMEOUT, HIGH_CPU, HIGH_MEMORY, HIGH_DISK_USAGE, NETWORK_DELAY, NETWORK_LOSS, "
+        "KILLED, PROCESS_PAUSED, CONNECTION_RESET\n\n"
+        "**Available Node Kinds**: service, pod, container, span, deployment\n"
+        "**Available Edge Kinds**: calls, depends_on, affects, routes_to\n"
     )
 
 
@@ -233,6 +258,75 @@ def _convert_trajectory(trajectory: list) -> list:
         if obs:
             result.append({"role": "tool", "content": obs, "tool_call_id": f"exec_{i}"})
     return result
+
+
+def _strip_markdown_json(text: str) -> str:
+    """Strip ```json ... ``` code blocks, extract pure JSON."""
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+def _compress_findings(
+    trajectory_messages: list,
+    compress_sp: str,
+    compress_up: str,
+    question: str,
+) -> str | None:
+    """Call LLM with compress prompts to synthesize a full CausalGraph JSON.
+
+    Returns the CausalGraph JSON string, or None on failure.
+    """
+    from openai import OpenAI
+
+    # Build messages: system + trajectory context + compress user prompt
+    messages = [{"role": "system", "content": compress_sp}]
+
+    # Add trajectory as conversation context
+    for msg in trajectory_messages:
+        role = msg.get("role", "assistant")
+        content = msg.get("content", "")
+        if role == "tool":
+            # Convert tool messages to user messages for context
+            messages.append({"role": "user", "content": f"[Tool Result]\n{content}"})
+        else:
+            messages.append({"role": role, "content": content})
+
+    # Add the compress user prompt (with incident description from question)
+    # Extract incident description from the question for the compress prompt
+    incident_desc = question[:500] if question else "Unknown incident"
+    final_up = compress_up.replace("{incident_description}", incident_desc)
+    messages.append({"role": "user", "content": final_up})
+
+    try:
+        client = OpenAI(
+            api_key=configs["API_KEY"],
+            base_url=configs["API_BASE"],
+        )
+        response = client.chat.completions.create(
+            model=configs["MODEL"],
+            messages=messages,
+            temperature=0.0,
+        )
+        raw = response.choices[0].message.content or ""
+        logger.info(f"Compress response (first 500 chars): {raw[:500]}")
+
+        # Parse and validate
+        cleaned = _strip_markdown_json(raw)
+        parsed = json.loads(cleaned)
+        # Must have at least root_causes
+        if isinstance(parsed, dict) and "root_causes" in parsed:
+            # Ensure all required fields exist
+            parsed.setdefault("nodes", [])
+            parsed.setdefault("edges", [])
+            parsed.setdefault("component_to_service", {})
+            return json.dumps(parsed, ensure_ascii=False)
+        logger.warning(f"Compress output missing root_causes: {cleaned[:200]}")
+    except Exception as e:
+        logger.error(f"Compress step failed: {e}", exc_info=True)
+
+    return None
 
 
 def _write_stdout(data: dict) -> None:
@@ -297,16 +391,31 @@ def main():
         })
         sys.exit(1)
 
-    # ── Parse root causes ──────────────────────────────────────────────────
-    rc_names = _parse_root_causes(str(answer))
-    logger.info(f"Parsed root causes: {rc_names}")
+    # ── Convert trajectory to OpenAI format ─────────────────────────────
+    openai_trajectory = _convert_trajectory(trajectory)
 
-    root_causes = [{"component": rc, "state": []} for rc in rc_names]
-    output_json = json.dumps({"nodes": [], "edges": [], "root_causes": root_causes})
+    # ── Compress findings into full CausalGraph ───────────────────────────
+    compress_sp = payload.get("compress_system_prompt", "")
+    compress_up = payload.get("compress_user_prompt", "")
+
+    output_json = None
+    if compress_sp and compress_up:
+        logger.info("Running compress step to generate full CausalGraph...")
+        output_json = _compress_findings(
+            openai_trajectory, compress_sp, compress_up, question
+        )
+
+    # Fallback: root_causes only (no nodes/edges)
+    if not output_json:
+        logger.warning("Compress step skipped or failed, falling back to root_causes only")
+        rc_names = _parse_root_causes(str(answer))
+        logger.info(f"Parsed root causes: {rc_names}")
+        root_causes = [{"component": rc, "state": []} for rc in rc_names]
+        output_json = json.dumps({"nodes": [], "edges": [], "root_causes": root_causes})
 
     _write_stdout({
         "output": output_json,
-        "trajectory": _convert_trajectory(trajectory),
+        "trajectory": openai_trajectory,
         "usage": _tracker.get_usage(),
     })
 
