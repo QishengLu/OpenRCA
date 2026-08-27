@@ -20,17 +20,19 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/home/nn/SOTA-agents/RolloutRunner")
-from src.usage_tracker import UsageTracker
-
-_tracker = UsageTracker()
-_tracker.install_openai_hooks()
-
-# 清理 RolloutRunner 路径和 src 模块缓存，避免与本项目的 src 包冲突
-sys.path.remove("/home/nn/SOTA-agents/RolloutRunner")
-for _mod in list(sys.modules):
-    if _mod == "src" or _mod.startswith("src."):
-        del sys.modules[_mod]
+# Optional: hook into usage tracker if available (SOTA-agents-internal;
+# absent on a standalone clone, which is fine — _tracker stays None).
+try:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "harness", "RolloutRunner"))
+    from src.usage_tracker import UsageTracker
+    _tracker = UsageTracker()
+    _tracker.install_openai_hooks()
+    sys.path.remove(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "harness", "RolloutRunner"))
+    for _mod in list(sys.modules):
+        if _mod == "src" or _mod.startswith("src."):
+            del sys.modules[_mod]
+except ImportError:
+    _tracker = None
 
 
 from dotenv import load_dotenv
@@ -413,11 +415,13 @@ def main():
         root_causes = [{"component": rc, "state": []} for rc in rc_names]
         output_json = json.dumps({"nodes": [], "edges": [], "root_causes": root_causes})
 
-    _write_stdout({
+    result = {
         "output": output_json,
         "trajectory": openai_trajectory,
-        "usage": _tracker.get_usage(),
-    })
+    }
+    if _tracker:
+        result["usage"] = _tracker.get_usage()
+    _write_stdout(result)
 
 
 if __name__ == "__main__":
